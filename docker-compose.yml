@@ -3,9 +3,9 @@ services:
     build: .
     container_name: trading-bot-automated-trading-bot-1
     restart: unless-stopped
-    # --- NOUVELLE SECTION AJOUTÉE ICI ---
+    env_file:
+      - .env
     volumes:
-      # Syntaxe: [dossier sur la machine hôte]:[dossier dans le conteneur]
       - ./logs:/app/logs
 
 networks:

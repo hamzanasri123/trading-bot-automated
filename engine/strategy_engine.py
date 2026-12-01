@@ -1,258 +1,353 @@
 # engine/strategy_engine.py
-import asyncio, logging, time, json
-from config import MAX_TRADE_SIZE_USD
-# --- NOUVEL IMPORT ---
-from concurrent.futures import ProcessPoolExecutor
+"""
+Smart opportunistic multi-pair arbitrage strategy engine.
+Scans all configured symbols across all synced exchange order books, computes exact
+depth-walked net profit (including fees & slippage buffer), prioritizes the highest-value
+opportunity, verifies real balances, and dispatches atomic execution.
+"""
+import asyncio
+import logging
+import time
+from dataclasses import dataclass
+from typing import Dict, List, Optional, Sequence, Tuple
 
-# --- NOUVELLE FONCTION (en dehors de la classe) ---
-# Cette fonction doit être en dehors de la classe pour que multiprocessing puisse la "sérialiser"
-def calculate_real_profit_sync(asks_to_buy, bids_to_sell, buy_fee_pct: float, sell_fee_pct: float, max_size_usd: float):
+from config import BotConfig
+from engine.data_engine import DataEngine, OrderBook
+from engine.risk_manager import RiskManager
+
+
+@dataclass(frozen=True)
+class ArbitrageOpportunity:
+    symbol: str
+    buy_platform: str
+    sell_platform: str
+    volume: float
+    vwap_buy: float
+    vwap_sell: float
+    worst_buy_price: float
+    worst_sell_price: float
+    buy_cost_usd: float
+    sell_revenue_usd: float
+    total_fees_usd: float
+    slippage_buffer_usd: float
+    net_profit_usd: float
+    net_profit_pct: float
+    buy_fee_pct: float
+    sell_fee_pct: float
+
+
+def evaluate_orderbook_arbitrage(
+    symbol: str,
+    buy_platform: str,
+    sell_platform: str,
+    asks_to_buy: Sequence[Tuple[float, float]],
+    bids_to_sell: Sequence[Tuple[float, float]],
+    buy_fee_pct: float,
+    sell_fee_pct: float,
+    max_size_usd: float,
+    min_size_usd: float = 0.0,
+    slippage_buffer_pct: float = 0.0,
+    max_volume: Optional[float] = None,
+) -> Optional[ArbitrageOpportunity]:
     """
-    Calcule le profit réalisable en traversant le carnet d'ordres.
-    Cette version est synchrone et conçue pour être exécutée dans un processus séparé.
+    Walk top levels of `asks_to_buy` and `bids_to_sell` to compute the exact realizable
+    arbitrage volume, VWAP prices, worst limit prices required to sweep those levels,
+    and net profit after fees and slippage buffer.
     """
-    volume_traded, buy_cost, sell_revenue = 0, 0, 0
-    buy_idx, sell_idx = 0, 0
-    
-    # S'assurer que les données sont des listes et non des tuples pour la modification
+    if not asks_to_buy or not bids_to_sell or max_size_usd <= 0:
+        return None
+    if max_volume is not None and max_volume <= 0:
+        return None
+
     buy_qtys = [float(q) for _, q in asks_to_buy]
     sell_qtys = [float(q) for _, q in bids_to_sell]
+
+    volume_traded = 0.0
+    buy_cost = 0.0
+    sell_revenue = 0.0
+    worst_buy_price = 0.0
+    worst_sell_price = float("inf")
+
+    buy_idx = 0
+    sell_idx = 0
+    buy_fee_rate = buy_fee_pct / 100.0
+    sell_fee_rate = sell_fee_pct / 100.0
+    slippage_rate = slippage_buffer_pct / 100.0
 
     while buy_idx < len(asks_to_buy) and sell_idx < len(bids_to_sell):
         buy_price = float(asks_to_buy[buy_idx][0])
         sell_price = float(bids_to_sell[sell_idx][0])
 
-        if buy_price >= sell_price:
+        if buy_price <= 0 or sell_price <= 0 or buy_price >= sell_price:
             break
 
-        max_volume_allowed = (max_size_usd - buy_cost) / buy_price if buy_price > 0 else float('inf')
-        
-        vol = min(buy_qtys[buy_idx], sell_qtys[sell_idx], max_volume_allowed)
-
-        if vol <= 1e-9: # Si le volume est trop petit, on arrête
+        # Marginal profitability check BEFORE taking this level
+        unit_net = (
+            sell_price * (1.0 - sell_fee_rate)
+            - buy_price * (1.0 + buy_fee_rate)
+            - buy_price * slippage_rate
+        )
+        if unit_net <= 0:
             break
 
-        current_cost = vol * buy_price
-        current_revenue = vol * sell_price
-        
-        # Vérification de la rentabilité avant d'ajouter le volume
-        fees = (current_cost * (buy_fee_pct / 100)) + (current_revenue * (sell_fee_pct / 100))
-        if (current_revenue - current_cost - fees) <= 0:
+        remaining_usd = max_size_usd - buy_cost
+        if remaining_usd <= 1e-9:
+            break
+
+        max_vol_by_usd = remaining_usd / buy_price
+        max_vol_by_cap = (max_volume - volume_traded) if max_volume is not None else float("inf")
+        if max_vol_by_cap <= 1e-12:
+            break
+
+        vol = min(buy_qtys[buy_idx], sell_qtys[sell_idx], max_vol_by_usd, max_vol_by_cap)
+        if vol <= 1e-12:
             break
 
         volume_traded += vol
-        buy_cost += current_cost
-        sell_revenue += current_revenue
+        buy_cost += vol * buy_price
+        sell_revenue += vol * sell_price
+        worst_buy_price = max(worst_buy_price, buy_price)
+        worst_sell_price = min(worst_sell_price, sell_price)
 
         buy_qtys[buy_idx] -= vol
         sell_qtys[sell_idx] -= vol
 
-        if buy_qtys[buy_idx] <= 1e-9:
+        if buy_qtys[buy_idx] <= 1e-12:
             buy_idx += 1
-        if sell_qtys[sell_idx] <= 1e-9:
+        if sell_qtys[sell_idx] <= 1e-12:
             sell_idx += 1
-        
-        if buy_cost >= max_size_usd:
-            break
 
-    if volume_traded > 0:
-        total_fees = (buy_cost * (buy_fee_pct / 100)) + (sell_revenue * (sell_fee_pct / 100))
-        net_profit_usd = sell_revenue - buy_cost - total_fees
-        net_profit_pct = (net_profit_usd / buy_cost) * 100 if buy_cost > 0 else 0
-        return {
-            "volume": volume_traded, 
-            "buy_cost": buy_cost, 
-            "sell_revenue": sell_revenue, 
-            "net_profit_usd": net_profit_usd, 
-            "net_profit_pct": net_profit_pct
-        }
-    return None
+    if volume_traded <= 1e-12 or buy_cost < min_size_usd:
+        return None
+
+    total_fees = (buy_cost * buy_fee_rate) + (sell_revenue * sell_fee_rate)
+    slippage_cost = buy_cost * slippage_rate
+    net_profit_usd = sell_revenue - buy_cost - total_fees - slippage_cost
+    if net_profit_usd <= 0:
+        return None
+
+    net_profit_pct = (net_profit_usd / buy_cost) * 100.0
+    return ArbitrageOpportunity(
+        symbol=symbol,
+        buy_platform=buy_platform,
+        sell_platform=sell_platform,
+        volume=volume_traded,
+        vwap_buy=buy_cost / volume_traded,
+        vwap_sell=sell_revenue / volume_traded,
+        worst_buy_price=worst_buy_price,
+        worst_sell_price=worst_sell_price,
+        buy_cost_usd=buy_cost,
+        sell_revenue_usd=sell_revenue,
+        total_fees_usd=total_fees,
+        slippage_buffer_usd=slippage_cost,
+        net_profit_usd=net_profit_usd,
+        net_profit_pct=net_profit_pct,
+        buy_fee_pct=buy_fee_pct,
+        sell_fee_pct=sell_fee_pct,
+    )
 
 
 class StrategyEngine:
-    def __init__(self, order_books: dict, order_manager, notifier):
-        self._order_books = order_books
-        self._order_manager = order_manager
+    def __init__(
+        self,
+        data_engine: DataEngine,
+        order_manager,
+        risk_manager: RiskManager,
+        notifier,
+        config: BotConfig,
+    ) -> None:
+        self.data_engine = data_engine
+        self.order_manager = order_manager
+        self.risk_manager = risk_manager
         self.notifier = notifier
+        self.config = config
         self.logger = logging.getLogger(self.__class__.__name__)
-        self.taker_profit_threshold_pct = 0.05
-        self.maker_spread_threshold_pct = 0.0
-        self._is_trading_enabled = True
-        self._cooldown = 5
-        self._last_print_time = 0
-        self._print_interval = 10
-        self.active_maker_trade = None
-        
-        # --- NOUVEAUX ATTRIBUTS ---
-        # Crée un pool de processus. Par défaut, il utilisera tous les cœurs disponibles.
-        self.process_pool = ProcessPoolExecutor()
-        self.loop = asyncio.get_event_loop()
+        self._last_status_log_ts: float = 0.0
+        self._status_log_interval: float = 15.0
+        self._kill_switch_notified: bool = False
 
-    def _print_order_books(self):
-        print("\n" + "="*80 + f"\n--- ORDER BOOK SNAPSHOT ({time.strftime('%H:%M:%S')}) ---")
-        order_books_copy = dict(self._order_books)
-        if not order_books_copy: print("No order books available.")
-        for (platform, symbol), book in order_books_copy.items():
-            print(f"\n--- {platform} ({symbol}) ---")
-            asks, bids = book.get_asks(3), book.get_bids(3)
-            if not asks or not bids: print("Order book is empty or incomplete."); continue
-            print("ASKS (Sell)                  | BIDS (Buy)")
-            print("Price (USDC)   | Qty (BTC)     | Price (USDC)   | Qty (BTC)")
-            print("--------------|---------------|----------------|---------------")
-            for i in range(3):
-                ask_price, ask_qty = asks[i] if i < len(asks) else ('-', '-')
-                bid_price, bid_qty = bids[i] if i < len(bids) else ('-', '-')
-                print(f"{str(ask_price):<14} | {str(ask_qty):<13} | {str(bid_price):<14} | {str(bid_qty):<13}")
-        print("="*80 + "\n")
+    def scan_all_opportunities(self, now: Optional[float] = None) -> List[ArbitrageOpportunity]:
+        """
+        Scan every configured symbol across all valid exchange pairs in both directions,
+        and return profitable opportunities sorted by highest net profit USD first.
+        """
+        now_ts = time.monotonic() if now is None else now
+        opportunities: List[ArbitrageOpportunity] = []
+        depth = self.config.orderbook_depth_levels
 
-    async def run(self):
-        self.logger.info("Strategy Engine is running.")
-        while True:
-            await asyncio.sleep(0.1)
-            current_time = time.time()
-            if current_time - self._last_print_time > self._print_interval:
-                self._print_order_books()
-                self._last_print_time = current_time
-            if not self._is_trading_enabled or self.active_maker_trade:
+        for symbol in self.config.symbols:
+            if not self.risk_manager.can_trade(symbol, now=now_ts):
                 continue
-            try: order_books_copy = dict(self._order_books)
-            except Exception: continue
-            if len(order_books_copy) < 2: continue
-            platforms = list(order_books_copy.keys())
+
+            valid_books: Dict[str, OrderBook] = self.data_engine.get_valid_books_for_symbol(
+                symbol, max_age_seconds=self.config.orderbook_max_age_seconds, now=now_ts
+            )
+            if len(valid_books) < 2:
+                continue
+
+            platforms = list(valid_books.keys())
             for i in range(len(platforms)):
                 for j in range(i + 1, len(platforms)):
-                    platform_A_key, platform_B_key = platforms[i], platforms[j]
-                    if platform_A_key not in order_books_copy or platform_B_key not in order_books_copy: continue
-                    book_A, book_B = order_books_copy[platform_A_key], order_books_copy[platform_B_key]
-                    await self.evaluate_market_pair(book_A, book_B, platform_A_key[0], platform_B_key[0], platform_A_key[1])
-                    await self.evaluate_market_pair(book_B, book_A, platform_B_key[0], platform_A_key[0], platform_B_key[1])
+                    plat_a, plat_b = platforms[i], platforms[j]
+                    book_a, book_b = valid_books[plat_a], valid_books[plat_b]
 
-    async def evaluate_market_pair(self, book_buy_on, book_sell_on, buy_platform_name, sell_platform_name, symbol):
-        asks, bids = book_buy_on.get_asks(1), book_sell_on.get_bids(1)
-        if not asks or not bids: return
-        
-        best_ask_price = float(asks[0][0])
-        best_bid_price = float(bids[0][0])
-        
-        spread_pct = ((best_bid_price - best_ask_price) / best_ask_price) * 100
-        
-        taker_fee_buy = self._order_manager.get_fees(buy_platform_name)['taker']
-        taker_fee_sell = self._order_manager.get_fees(sell_platform_name)['taker']
-        taker_profit_pct = spread_pct - taker_fee_buy - taker_fee_sell
-        
-        if taker_profit_pct > self.taker_profit_threshold_pct:
-            self.logger.warning(f"[TAKER STRATEGY] Opportunity found! Est. Net Profit: {taker_profit_pct:.4f}%. (Spread: {spread_pct:.4f}%, Fees: {taker_fee_buy + taker_fee_sell:.4f}%)")
-            await self.execute_taker_strategy(book_buy_on, book_sell_on, buy_platform_name, sell_platform_name, symbol)
-        elif spread_pct > self.maker_spread_threshold_pct and not self.active_maker_trade:
-            self.logger.info(f"[MAKER STRATEGY] Favorable spread ({spread_pct:.4f}%). Triggering Maker logic.")
-            asyncio.create_task(self.execute_maker_strategy(book_buy_on, book_sell_on, buy_platform_name, sell_platform_name, symbol))
+                    for buy_plat, buy_book, sell_plat, sell_book in (
+                        (plat_a, book_a, plat_b, book_b),
+                        (plat_b, book_b, plat_a, book_a),
+                    ):
+                        # Fast O(1) pre-filter on top-of-book before walking depth
+                        best_ask = buy_book.best_ask()
+                        best_bid = sell_book.best_bid()
+                        if not best_ask or not best_bid or best_ask[0] >= best_bid[0]:
+                            continue
 
-    async def execute_taker_strategy(self, book_buy, book_sell, platform_buy_name, platform_sell_name, symbol):
-        asks, bids = book_buy.get_asks(10), book_sell.get_bids(10)
-        if not asks or not bids: return
-        
-        taker_fee_buy = self._order_manager.get_fees(platform_buy_name)['taker']
-        taker_fee_sell = self._order_manager.get_fees(platform_sell_name)['taker']
-        
-        # --- MODIFICATION : Délégation du calcul lourd ---
-        result = await self.loop.run_in_executor(
-            self.process_pool, 
-            calculate_real_profit_sync, 
-            asks, bids, taker_fee_buy, taker_fee_sell, MAX_TRADE_SIZE_USD
+                        buy_fee_pct = self.order_manager.get_fees(buy_plat, symbol)["taker"]
+                        sell_fee_pct = self.order_manager.get_fees(sell_plat, symbol)["taker"]
+
+                        opp = evaluate_orderbook_arbitrage(
+                            symbol=symbol,
+                            buy_platform=buy_plat,
+                            sell_platform=sell_plat,
+                            asks_to_buy=buy_book.get_asks(depth),
+                            bids_to_sell=sell_book.get_bids(depth),
+                            buy_fee_pct=buy_fee_pct,
+                            sell_fee_pct=sell_fee_pct,
+                            max_size_usd=self.config.max_trade_size_usd,
+                            min_size_usd=self.config.min_trade_size_usd,
+                            slippage_buffer_pct=self.config.slippage_buffer_pct,
+                        )
+                        if (
+                            opp is not None
+                            and opp.net_profit_pct >= self.config.min_net_profit_pct
+                            and opp.net_profit_usd >= self.config.min_net_profit_usd
+                        ):
+                            opportunities.append(opp)
+
+        # Opportunistic prioritization: highest expected net USD profit first, then % profit
+        opportunities.sort(key=lambda o: (o.net_profit_usd, o.net_profit_pct), reverse=True)
+        return opportunities
+
+    async def evaluate_and_execute_once(self) -> Optional[dict]:
+        """Run one scan cycle and execute the highest-priority feasible opportunity."""
+        if self.risk_manager.kill_switch_active:
+            if not self._kill_switch_notified:
+                self._kill_switch_notified = True
+                await self.notifier.send_message(
+                    f"🛑 *KILL SWITCH ACTIVATED*\nReason: {self.risk_manager.kill_switch_reason}"
+                )
+            return None
+
+        opportunities = self.scan_all_opportunities()
+        if not opportunities:
+            return None
+
+        for opp in opportunities:
+            if not self.risk_manager.can_trade(opp.symbol):
+                continue
+
+            base_currency, quote_currency = opp.symbol.split("/")
+            buy_quote_bal, sell_base_bal = await asyncio.gather(
+                self.order_manager.get_balance(opp.buy_platform, quote_currency),
+                self.order_manager.get_balance(opp.sell_platform, base_currency),
+            )
+
+            affordable_volume = self.risk_manager.compute_affordable_volume(
+                desired_volume=opp.volume,
+                worst_buy_price=opp.worst_buy_price,
+                buy_fee_pct=opp.buy_fee_pct,
+                buy_quote_balance=buy_quote_bal,
+                sell_base_balance=sell_base_bal,
+            )
+            if affordable_volume <= 0:
+                self.logger.debug(
+                    f"Skipping {opp.symbol} ({opp.buy_platform}->{opp.sell_platform}): "
+                    f"insufficient balance ({opp.buy_platform} {quote_currency}={buy_quote_bal}, "
+                    f"{opp.sell_platform} {base_currency}={sell_base_bal})."
+                )
+                continue
+
+            # Recompute exact opportunity if volume was capped by balance
+            final_opp = opp
+            if affordable_volume < opp.volume * 0.999999:
+                buy_book = self.data_engine.order_books.get((opp.buy_platform, opp.symbol))
+                sell_book = self.data_engine.order_books.get((opp.sell_platform, opp.symbol))
+                if not buy_book or not sell_book:
+                    continue
+                recomputed = evaluate_orderbook_arbitrage(
+                    symbol=opp.symbol,
+                    buy_platform=opp.buy_platform,
+                    sell_platform=opp.sell_platform,
+                    asks_to_buy=buy_book.get_asks(self.config.orderbook_depth_levels),
+                    bids_to_sell=sell_book.get_bids(self.config.orderbook_depth_levels),
+                    buy_fee_pct=opp.buy_fee_pct,
+                    sell_fee_pct=opp.sell_fee_pct,
+                    max_size_usd=self.config.max_trade_size_usd,
+                    min_size_usd=self.config.min_trade_size_usd,
+                    slippage_buffer_pct=self.config.slippage_buffer_pct,
+                    max_volume=affordable_volume,
+                )
+                if (
+                    recomputed is None
+                    or recomputed.net_profit_pct < self.config.min_net_profit_pct
+                    or recomputed.net_profit_usd < self.config.min_net_profit_usd
+                ):
+                    continue
+                final_opp = recomputed
+
+            # Execute highest-priority feasible opportunity
+            self.logger.info(
+                f"[OPPORTUNITY] {final_opp.symbol} | Buy {final_opp.buy_platform} @ <= {final_opp.worst_buy_price:.4f} "
+                f"-> Sell {final_opp.sell_platform} @ >= {final_opp.worst_sell_price:.4f} | "
+                f"Vol: {final_opp.volume:.6f} | Est. Net: ${final_opp.net_profit_usd:.4f} ({final_opp.net_profit_pct:.4f}%)"
+            )
+            self.risk_manager.mark_execution_start(final_opp.symbol)
+            try:
+                result = await self.order_manager.execute_arbitrage(final_opp)
+                self.risk_manager.record_trade_result(
+                    realized_pnl_usd=result.get("realized_pnl_usd", 0.0),
+                    success=result.get("success", False),
+                )
+                return result
+            finally:
+                self.risk_manager.mark_execution_end(final_opp.symbol)
+
+        return None
+
+    def _log_market_snapshot(self) -> None:
+        lines = ["--- Market Snapshot ---"]
+        for symbol in self.config.symbols:
+            valid_books = self.data_engine.get_valid_books_for_symbol(
+                symbol, max_age_seconds=self.config.orderbook_max_age_seconds
+            )
+            parts = []
+            for plat, book in sorted(valid_books.items()):
+                bid = book.best_bid()
+                ask = book.best_ask()
+                if bid and ask:
+                    parts.append(f"{plat}: {bid[0]:.4f}/{ask[0]:.4f}")
+            summary = " | ".join(parts) if parts else "waiting for synced order books..."
+            lines.append(f"  {symbol}: {summary}")
+        lines.append(
+            f"  Daily PnL: ${self.risk_manager.daily_pnl_usd:+.4f} | "
+            f"Kill-Switch: {'ACTIVE' if self.risk_manager.kill_switch_active else 'OFF'}"
         )
-        
-        if result and result['net_profit_pct'] > self.taker_profit_threshold_pct:
-            self.logger.info(f"--- Triggering TAKER order for {result['net_profit_pct']:.4f}% profit. ---")
-            self._is_trading_enabled = False
-            asyncio.create_task(self.notifier.send_message(f"🚀 *Taker Opportunity Found* 🚀\nProfit: *{result['net_profit_pct']:.4f}%*\nBuy on {platform_buy_name}, Sell on {platform_sell_name}."))
-            asyncio.create_task(self._order_manager.execute_arbitrage(
-                volume=result['volume'], 
-                platform_buy=platform_buy_name, 
-                platform_sell=platform_sell_name, 
-                max_buy_price=float(asks[0][0]), 
-                min_sell_price=float(bids[0][0]), 
-                symbol=symbol
-            ))
-            asyncio.create_task(self.cooldown_trading())
+        self.logger.info("\n".join(lines))
 
-    async def execute_maker_strategy(self, book_buy_on, book_sell_on, buy_platform, sell_platform, symbol):
-        if self.active_maker_trade: return
-        buy_bids = book_buy_on.get_bids(1)
-        sell_asks = book_sell_on.get_asks(1)
-        if not buy_bids or not sell_asks: return
-        our_buy_price = float(buy_bids[0][0]) + 0.01
-        our_sell_price = float(sell_asks[0][0]) - 0.01
-        if our_buy_price >= our_sell_price:
-            self.logger.info(f"Maker prices crossed or invalid. Buy: {our_buy_price}, Sell: {our_sell_price}. Aborting.")
-            return
-        self.logger.info("--- Triggering MAKER orders (Post-Only) ---")
-        self._is_trading_enabled = False
-        volume = MAX_TRADE_SIZE_USD / our_buy_price
-        buy_order_task = asyncio.create_task(self._order_manager.create_limit_order(buy_platform, symbol, 'buy', volume, our_buy_price, post_only=True))
-        sell_order_task = asyncio.create_task(self._order_manager.create_limit_order(sell_platform, symbol, 'sell', volume, our_sell_price, post_only=True))
-        buy_result, sell_result = await asyncio.gather(buy_order_task, sell_order_task)
-        if buy_result and buy_result.get('id') and sell_result and sell_result.get('id'):
-            self.active_maker_trade = {
-                "buy_leg": buy_result, "sell_leg": sell_result, 
-                "status": "active", "creation_time": time.time(),
-                "buy_platform": buy_platform, "sell_platform": sell_platform, "symbol": symbol
-            }
-            self.logger.info(f"Active Maker trade created. Buy ID: {buy_result['id']}, Sell ID: {sell_result['id']}")
-            asyncio.create_task(self.maker_trade_monitoring_loop())
-        else:
-            self.logger.error("Failed to place one or both Maker (Post-Only) orders. Cleaning up.")
-            if buy_result and buy_result.get('id'): await self._order_manager.cancel_order(buy_platform, buy_result['id'], symbol)
-            if sell_result and sell_result.get('id'): await self._order_manager.cancel_order(sell_platform, sell_result['id'], symbol)
-            self._is_trading_enabled = True
-
-    async def maker_trade_monitoring_loop(self):
-        self.logger.info("Starting Maker trade monitoring loop...")
-        while self.active_maker_trade:
-            await self.check_maker_trade_status()
-            await asyncio.sleep(1)
-        self.logger.info("Exiting Maker trade monitoring loop.")
-        await self.cooldown_trading()
-
-    async def check_maker_trade_status(self):
-        if not self.active_maker_trade: return
-        trade_info = self.active_maker_trade
-        buy_leg, sell_leg = trade_info['buy_leg'], trade_info['sell_leg']
-        buy_platform, sell_platform, symbol = trade_info['buy_platform'], trade_info['sell_platform'], trade_info['symbol']
-        buy_book = self._order_books.get((buy_platform, symbol))
-        sell_book = self._order_books.get((sell_platform, symbol))
-        if not buy_book or not sell_book: return
-        current_best_bid_buy_platform = float(buy_book.get_bids(1)[0][0]) if buy_book.get_bids(1) else 0
-        current_best_ask_sell_platform = float(sell_book.get_asks(1)[0][0]) if sell_book.get_asks(1) else float('inf')
-        if current_best_bid_buy_platform > buy_leg['price']:
-            self.logger.info("Queue Jump: Market moved against our Buy Maker order. Repositioning...")
-            await self.cancel_and_reset_maker_trade(); return
-        if current_best_ask_sell_platform < sell_leg['price']:
-            self.logger.info("Queue Jump: Market moved against our Sell Maker order. Repositioning...")
-            await self.cancel_and_reset_maker_trade(); return
-        buy_status_task = self._order_manager.fetch_order_status(buy_platform, buy_leg['id'], symbol)
-        sell_status_task = self._order_manager.fetch_order_status(sell_platform, sell_leg['id'], symbol)
-        buy_order, sell_order = await asyncio.gather(buy_status_task, sell_status_task)
-        if buy_order and buy_order['status'] == 'closed' and sell_order and sell_order['status'] == 'closed':
-            self.logger.info("SUCCESS: Both Maker legs filled! Profit captured."); await self.notifier.send_message("✅ *Maker Arbitrage Success* ✅\nBoth passive orders were filled."); self.active_maker_trade = None; return
-        if (buy_order and buy_order['status'] == 'closed') and (sell_order and sell_order['status'] == 'open'):
-            self.logger.warning("Maker leg filled (Buy). Chasing the Sell leg."); await self.notifier.send_message("🏃‍♂️ *Chasing Maker Leg* 🏃‍♂️\nBuy order filled. Converting Sell order to Taker to complete trade."); await self._order_manager.cancel_order(sell_platform, sell_leg['id'], symbol); await self._order_manager.create_limit_order(sell_platform, symbol, 'sell', sell_leg['amount'], sell_order['price'] * 0.99); self.active_maker_trade = None; return
-        if (sell_order and sell_order['status'] == 'closed') and (buy_order and buy_order['status'] == 'open'):
-            self.logger.warning("Maker leg filled (Sell). Chasing the Buy leg."); await self.notifier.send_message("🏃‍♂️ *Chasing Maker Leg* 🏃‍♂️\nSell order filled. Converting Buy order to Taker to complete trade."); await self._order_manager.cancel_order(buy_platform, buy_leg['id'], symbol); await self._order_manager.create_limit_order(buy_platform, symbol, 'buy', buy_leg['amount'], buy_order['price'] * 1.01); self.active_maker_trade = None; return
-        if time.time() - trade_info['creation_time'] > 30:
-            self.logger.info("Maker orders timed out. Cancelling and resetting."); await self.cancel_and_reset_maker_trade(); return
-
-    async def cancel_and_reset_maker_trade(self):
-        if not self.active_maker_trade: return
-        self.logger.info("Cancelling active maker orders to reposition.")
-        buy_leg, sell_leg = self.active_maker_trade['buy_leg'], self.active_maker_trade['sell_leg']
-        await asyncio.gather(
-            self._order_manager.cancel_order(buy_leg['info']['platform'], buy_leg['id'], buy_leg['symbol']),
-            self._order_manager.cancel_order(sell_leg['info']['platform'], sell_leg['id'], sell_leg['symbol'])
+    async def run(self) -> None:
+        self.logger.info(
+            f"StrategyEngine started for symbols={self.config.symbols} "
+            f"(min_profit={self.config.min_net_profit_pct}%, max_size=${self.config.max_trade_size_usd})."
         )
-        self.active_maker_trade = None
-        self.logger.info("Maker trade reset. Resuming general strategy evaluation.")
+        while True:
+            try:
+                now = time.monotonic()
+                if now - self._last_status_log_ts >= self._status_log_interval:
+                    self._log_market_snapshot()
+                    self._last_status_log_ts = now
 
-    async def cooldown_trading(self):
-        await asyncio.sleep(self._cooldown)
-        self.logger.info(f"Trading re-enabled after {self._cooldown}s cooldown.")
-        self._is_trading_enabled = True
+                await self.evaluate_and_execute_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                self.logger.error(f"Unexpected error in StrategyEngine loop: {e}", exc_info=True)
+            await asyncio.sleep(self.config.loop_interval_seconds)

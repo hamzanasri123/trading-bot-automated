@@ -1,77 +1,67 @@
 # analysis/performance_analyzer.py
-import sqlite3
-import pandas as pd
+"""
+Performance report generator from the SQLite trading journal.
+"""
 import os
+import sqlite3
 
-def analyze_performance(db_path='logs/trading_journal.db'):
-    """
-    Analyse les trades enregistrés dans la base de données SQLite et affiche un rapport.
-    """
-    print("--- Rapport de Performance du Bot de Trading ---")
+import pandas as pd
+
+
+def analyze_performance(db_path: str = "logs/trading_journal.db") -> None:
+    print("--- Rapport de Performance du Bot d'Arbitrage ---")
 
     if not os.path.exists(db_path):
-        print(f"Erreur: La base de données '{db_path}' n'a pas été trouvée.")
-        print("Assurez-vous que le bot a déjà tourné et enregistré des trades.")
+        print(f"Erreur: La base de données '{db_path}' est introuvable.")
         return
 
     try:
-        conn = sqlite3.connect(db_path)
-        # Utilise pandas pour lire facilement les données SQL dans un DataFrame
-        df = pd.read_sql_query("SELECT * FROM trades", conn)
-        conn.close()
+        with sqlite3.connect(db_path) as conn:
+            df = pd.read_sql_query("SELECT * FROM trades", conn)
     except Exception as e:
         print(f"Erreur lors de la lecture de la base de données: {e}")
         return
 
     if df.empty:
-        print("Aucun trade n'a été trouvé dans le journal.")
-        print("Le bot n'a peut-être pas encore exécuté de transaction.")
+        print("Aucun trade enregistré pour le moment.")
         return
 
-    # --- Calculs des Indicateurs de Performance ---
+    df["profit_usd"] = pd.to_numeric(df["profit_usd"], errors="coerce").fillna(0.0)
+    executed = df[df["status"].isin(["FILLED", "HEDGED_ORPHAN"])] if "status" in df.columns else df
 
-    total_trades = len(df)
-    
-    # On ne considère que les trades où un profit a été réellement calculé
-    profitable_trades = df[df['profit_usd'] > 0]
-    losing_trades = df[df['profit_usd'] <= 0]
+    total_events = len(df)
+    total_executed = len(executed)
+    profitable = executed[executed["profit_usd"] > 0]
+    losing = executed[executed["profit_usd"] <= 0]
 
-    total_profit_usd = df['profit_usd'].sum()
-    win_rate = (len(profitable_trades) / total_trades) * 100 if total_trades > 0 else 0
-    
-    avg_profit_per_trade = total_profit_usd / total_trades if total_trades > 0 else 0
-    avg_profit_winning_trade = profitable_trades['profit_usd'].mean() if len(profitable_trades) > 0 else 0
-    avg_loss_losing_trade = losing_trades['profit_usd'].mean() if len(losing_trades) > 0 else 0
-
-    # Profit Factor: Gain total des trades gagnants / Perte totale des trades perdants
-    total_gains = profitable_trades['profit_usd'].sum()
-    total_losses = abs(losing_trades['profit_usd'].sum())
-    profit_factor = total_gains / total_losses if total_losses > 0 else float('inf')
-
-    # --- Affichage du Rapport ---
+    total_profit_usd = executed["profit_usd"].sum()
+    win_rate = (len(profitable) / total_executed) * 100.0 if total_executed > 0 else 0.0
+    avg_profit = total_profit_usd / total_executed if total_executed > 0 else 0.0
+    total_gains = profitable["profit_usd"].sum()
+    total_losses = abs(losing["profit_usd"].sum())
+    profit_factor = total_gains / total_losses if total_losses > 0 else float("inf")
 
     print("\n--- Résumé Général ---")
-    print(f"Nombre total de trades enregistrés: {total_trades}")
-    print(f"Profit/Perte Net Total (estimé):   ${total_profit_usd:,.2f}")
-    
-    print("\n--- Performance des Trades ---")
-    print(f"Taux de réussite (Win Rate):         {win_rate:.2f}%")
-    print(f"Nombre de trades gagnants:           {len(profitable_trades)}")
-    print(f"Nombre de trades perdants/nuls:      {len(losing_trades)}")
-    print(f"Profit Factor:                       {profit_factor:.2f}")
+    print(f"Événements enregistrés:     {total_events}")
+    print(f"Trades exécutés:            {total_executed}")
+    print(f"PnL Net Total:              ${total_profit_usd:+.4f}")
+    print(f"Win Rate:                   {win_rate:.2f}%")
+    print(f"Profit Factor:              {profit_factor:.2f}")
+    print(f"Gain moyen / trade exécuté: ${avg_profit:+.4f}")
 
-    print("\n--- Statistiques par Trade ---")
-    print(f"Gain moyen par trade:                ${avg_profit_per_trade:,.4f}")
-    print(f"Gain moyen par trade gagnant:        ${avg_profit_winning_trade:,.4f}")
-    print(f"Perte moyenne par trade perdant:     ${avg_loss_losing_trade:,.4f}")
+    if not executed.empty and "symbol" in executed.columns:
+        print("\n--- Performance par Paire ---")
+        by_symbol = executed.groupby("symbol").agg(
+            trades=("profit_usd", "count"),
+            net_pnl_usd=("profit_usd", "sum"),
+            avg_pnl_usd=("profit_usd", "mean"),
+        )
+        print(by_symbol.to_string())
 
-    # Afficher les 5 derniers trades pour un aperçu rapide
-    print("\n--- 5 Derniers Trades Enregistrés ---")
-    # Affiche les colonnes pertinentes des 5 dernières lignes
-    print(df[['timestamp', 'event_type', 'symbol', 'volume', 'profit_usd']].tail(5).to_string(index=False))
+    print("\n--- 5 Derniers Événements ---")
+    cols = [c for c in ["timestamp", "event_type", "symbol", "status", "volume", "profit_usd"] if c in df.columns]
+    print(df[cols].tail(5).to_string(index=False))
 
 
 if __name__ == "__main__":
-    # Pour lancer ce script, assurez-vous d'être dans le bon environnement
-    # et que le chemin vers la base de données est correct.
     analyze_performance()
